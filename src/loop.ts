@@ -6,12 +6,29 @@ import type { RedeemRequest, RedeemResult } from "./redeem.js";
 export const MAX_ATTEMPTS = 5;
 
 /**
- * Stop the run when the API says this few requests remain in its window.
- * The window LENGTH is unknown (never probed), so we cannot wait it out —
- * the only safe move is to stop and let the next scheduled run pick up the
- * rest. The appended ledger row is the progress marker; nothing is lost.
+ * Pause the run when the API says this few requests remain in its window.
+ *
+ * This is the PER-IP budget: 30 requests per rolling ~60s window, shared across
+ * every fid (measured 2026-08-19). It is not the per-fid throttle — that one
+ * arrives as 40019/40002 and parks a single fid, handled separately below.
  */
 export const RATE_LIMIT_FLOOR = 2;
+
+/**
+ * How long to sleep when the IP budget runs out. The window was measured
+ * resetting at +64s, so this is the clock estimate — but it is only an
+ * estimate. Recovery is CONFIRMED by reading x-ratelimit-remaining off the next
+ * response; if it is still at the floor we simply wait again.
+ */
+export const RATE_LIMIT_WAIT_MS = 65_000;
+
+/**
+ * Bound on total window waits in one run, so a budget that never recovers
+ * cannot spin forever. 130 requests at 30 per window needs ~4 waits even with
+ * zero pacing; 10 is generous headroom and caps the worst case at ~11 minutes
+ * of waiting, well inside the hourly schedule.
+ */
+export const MAX_RATE_LIMIT_WAITS = 10;
 
 /**
  * The err_codes that condemn a ROSTER ENTRY rather than a code or a pair.
@@ -48,6 +65,9 @@ export type LoopSummary = {
   byOutcome: Record<Outcome, number>;
   skipped: { deadCode: number; deadPlayer: number; parkedFid: number };
   capReached: boolean;
+  /** How many times the run paused to wait out the IP window. */
+  rateLimitWaits: number;
+  /** True only if we gave up waiting — the wait bound was exhausted. */
   rateLimitStop: boolean;
   halted: { unit: WorkUnit; entry: ErrCodeEntry; result: RedeemResult } | null;
 };
@@ -128,6 +148,7 @@ export async function runRedemptions(store: Store, send: SendFn, opts: LoopOptio
     byOutcome: emptyOutcomes(),
     skipped: { deadCode: 0, deadPlayer: 0, parkedFid: 0 },
     capReached: false,
+    rateLimitWaits: 0,
     rateLimitStop: false,
     halted: null,
   };
@@ -135,6 +156,8 @@ export async function runRedemptions(store: Store, send: SendFn, opts: LoopOptio
   const deadCodes = new Set<string>();
   const deadPlayers = new Set<string>();
   const parkedUntil = new Map<string, number>();
+  /** Set by a response at the floor, cleared by the next one above it. */
+  let windowExhausted = false;
 
   for (const unit of work) {
     if (summary.attempted >= opts.maxRequests) {
@@ -155,7 +178,27 @@ export async function runRedemptions(store: Store, send: SendFn, opts: LoopOptio
       continue;
     }
 
-    if (summary.attempted > 0) await sleep(opts.delayMs);
+    // The IP budget is out. Wait for the window instead of ending the run: at
+    // 30 requests a window the roster takes ~4 windows, and a run that stopped
+    // here could never cover it before a typical code expires. Only reached
+    // when a request is actually about to be sent — a skipped unit costs
+    // nothing, so it must not consume a wait.
+    if (windowExhausted) {
+      if (summary.rateLimitWaits >= MAX_RATE_LIMIT_WAITS) {
+        summary.rateLimitStop = true;
+        break;
+      }
+      summary.rateLimitWaits++;
+      console.log(
+        `  x-ratelimit-remaining <= ${RATE_LIMIT_FLOOR} - waiting ${RATE_LIMIT_WAIT_MS}ms for the IP window ` +
+          `(wait ${summary.rateLimitWaits} of ${MAX_RATE_LIMIT_WAITS}, ${summary.attempted} sent so far)`,
+      );
+      await sleep(RATE_LIMIT_WAIT_MS);
+      // Cleared on faith; the response below is what actually confirms recovery.
+      windowExhausted = false;
+    } else if (summary.attempted > 0) {
+      await sleep(opts.delayMs);
+    }
     summary.attempted++;
 
     const result = await send({ fid: unit.fid, kid: unit.kid, cdk: unit.code });
@@ -197,9 +240,10 @@ export async function runRedemptions(store: Store, send: SendFn, opts: LoopOptio
       parkedUntil.set(unit.fid, Date.now() + entry.retryAfterMs);
     }
 
+    // Recovery is read off the response, not assumed from the clock: still at
+    // the floor after a wait simply means another wait.
     if (result.rateLimitRemaining !== null && result.rateLimitRemaining <= RATE_LIMIT_FLOOR) {
-      summary.rateLimitStop = true;
-      break;
+      windowExhausted = true;
     }
   }
 

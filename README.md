@@ -67,15 +67,18 @@ tells you which file to close. Nothing is lost.
 
 ## Safety
 
-This sends real redemptions on behalf of real players against a published rate limit of
-30 requests per window. The defaults reflect that:
+This sends real redemptions on behalf of real players against an IP budget of 30 requests
+per rolling ~60s window (measured 2026-08-19). The defaults reflect that:
 
 - **Dry run is the default.** `npm start` sends no POSTs — it resolves the work list,
   logs the signed payloads it *would* send, and exits. `--live` is the only way to send.
-- **Hard request cap**, `MAX_REQUESTS_PER_RUN` (default 10, max 30), per-run override
-  `--max-requests`.
-- **Paces off `x-ratelimit-remaining`** read from every response, and stops the run at a
-  floor of 2 rather than guessing — the rate-limit *window* has never been measured.
+- **Hard request cap**, `MAX_REQUESTS_PER_RUN` (default 10, max 500; `.env` sets 130),
+  per-run override `--max-requests`. This is a per-run *work* budget, not a rate limit.
+- **Paces off `x-ratelimit-remaining`** read from every response. At the floor of 2 the
+  run **pauses ~65s for the window to reset and then continues**, confirming recovery
+  from the next response rather than trusting the clock. `REQUEST_DELAY_MS=2100` keeps
+  throughput at ~28/minute so the pause is the exception. A run gives up only after 10
+  waits with no recovery — the 117-player roster takes roughly four windows.
 - **Any `err_code: 0` halts the run immediately** and writes no redemption row. Zero is
   the systemic-failure bucket (rotated salt, clock skew), not a success and not a verdict
   on the pair being attempted. The run exits non-zero.

@@ -87,7 +87,7 @@ function dryRun(store: Store, cli: Cli): void {
 /** Why the loop stopped. Exactly one of these is true for any finished run. */
 function stopReason(s: LoopSummary): string {
   if (s.halted !== null) return "HALT - systemic failure, see below";
-  if (s.rateLimitStop) return `rate-limit floor reached (x-ratelimit-remaining <= 2)`;
+  if (s.rateLimitStop) return `gave up waiting - the IP budget never recovered after ${s.rateLimitWaits} wait(s)`;
   if (s.capReached) return `request cap reached (--max-requests)`;
   return "work exhausted - nothing left to attempt";
 }
@@ -109,6 +109,7 @@ function report(s: LoopSummary): void {
   console.log(`  requests used   ${s.attempted} of ${s.workUnits} outstanding pair(s)`);
   console.log(`  outcomes        ${outcomes.length === 0 ? "none" : outcomes.map(([k, n]) => `${k}=${n}`).join("  ")}`);
   console.log(`  skipped         ${skipped.length === 0 ? "none" : skipped.map(([k, n]) => `${k}=${n}`).join("  ")}`);
+  if (s.rateLimitWaits > 0) console.log(`  window waits    ${s.rateLimitWaits} (paused for the IP budget to reset)`);
   console.log(`  stopped because ${stopReason(s)}`);
   console.log("-----------------------------------------------------");
 }

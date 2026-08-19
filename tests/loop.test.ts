@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { Store } from "../src/lib/store.js";
-import { flaggedFids, MAX_ATTEMPTS, runRedemptions, selectWork, type LoopOptions, type SendFn } from "../src/loop.js";
+import {
+  flaggedFids,
+  MAX_ATTEMPTS,
+  MAX_RATE_LIMIT_WAITS,
+  RATE_LIMIT_WAIT_MS,
+  runRedemptions,
+  selectWork,
+  type LoopOptions,
+  type SendFn,
+} from "../src/loop.js";
 import type { RedeemRequest, RedeemResult } from "../src/redeem.js";
 import { makeFixture, type Fixture, type FixtureSpec } from "./helpers/fixture.js";
 
@@ -312,17 +321,6 @@ describe("runRedemptions — safety limits", () => {
     expect(summary.workUnits).toBe(20);
   });
 
-  it("stops when x-ratelimit-remaining hits the floor", async () => {
-    const s = store({ players: Array.from({ length: 10 }, (_, i) => String(3000 + i)), codes: ["CODE_A"] });
-
-    // Count down 4, 3, 2 — the floor is 2.
-    const send = stubSend((_req, n) => ({ errCode: 20000, rateLimitRemaining: 5 - n }));
-    const summary = await runRedemptions(s, send, opts());
-
-    expect(send.sent).toHaveLength(3);
-    expect(summary.rateLimitStop).toBe(true);
-  });
-
   it("onlyFid restricts the run to that one player", async () => {
     const s = store({ players: ["1001", "1002", "1003"], codes: ["CODE_A"] });
 
@@ -339,6 +337,103 @@ describe("runRedemptions — safety limits", () => {
     const summary = await runRedemptions(s, send, opts());
     expect(send.sent).toHaveLength(0);
     expect(summary.attempted).toBe(0);
+  });
+});
+
+describe("runRedemptions — the per-IP window", () => {
+  const fids = (n: number): string[] => Array.from({ length: n }, (_, i) => String(3000 + i));
+
+  /**
+   * Records what the loop slept for. Time is never advanced for real — the
+   * loop's sleep is injected, so a 65s window wait resolves instantly and is
+   * recorded instead of being served by a timer.
+   */
+  function sleeps() {
+    const all: number[] = [];
+    return {
+      sleep: async (ms: number): Promise<void> => void all.push(ms),
+      windowWaits: (): number[] => all.filter((ms) => ms === RATE_LIMIT_WAIT_MS),
+    };
+  }
+
+  /**
+   * A fake IP budget on top of that: `budget` requests per window, refilled by
+   * a wait of RATE_LIMIT_WAIT_MS.
+   */
+  function windowSim(budget: number, refills = true) {
+    let remaining = budget;
+    const rec = sleeps();
+    const send = stubSend(() => {
+      remaining--;
+      return { errCode: 20000, rateLimitRemaining: Math.max(0, remaining) };
+    });
+    const sleep = async (ms: number): Promise<void> => {
+      await rec.sleep(ms);
+      if (ms === RATE_LIMIT_WAIT_MS && refills) remaining = budget;
+    };
+    return { send, sleep, windowWaits: rec.windowWaits };
+  }
+
+  it("waits out the window and finishes the work instead of ending the run", async () => {
+    const s = store({ players: fids(10), codes: ["CODE_A"] });
+    // Budget of 5 leaves 4, 3, 2 — the floor is 2, so three sends per window.
+    const sim = windowSim(5);
+
+    const summary = await runRedemptions(s, sim.send, opts({ sleep: sim.sleep }));
+
+    // All ten pairs done, across four windows, in one run.
+    expect(summary.workUnits).toBe(10);
+    expect(summary.attempted).toBe(10);
+    expect(sim.send.sent).toHaveLength(10);
+    expect(summary.byOutcome.success).toBe(10);
+    expect(s.redemptions()).toHaveLength(10);
+
+    // It paused rather than stopped, and stayed inside the bound.
+    expect(summary.rateLimitStop).toBe(false);
+    expect(summary.rateLimitWaits).toBe(3);
+    expect(sim.windowWaits()).toEqual([RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAIT_MS]);
+    expect(summary.rateLimitWaits).toBeLessThanOrEqual(MAX_RATE_LIMIT_WAITS);
+  });
+
+  it("gives up after MAX_RATE_LIMIT_WAITS when the budget never recovers", async () => {
+    const s = store({ players: fids(MAX_RATE_LIMIT_WAITS + 5), codes: ["CODE_A"] });
+    // refills: false — every response reports the budget still on the floor.
+    const sim = windowSim(1, false);
+
+    const summary = await runRedemptions(s, sim.send, opts({ sleep: sim.sleep }));
+
+    expect(summary.rateLimitWaits).toBe(MAX_RATE_LIMIT_WAITS);
+    expect(sim.windowWaits()).toHaveLength(MAX_RATE_LIMIT_WAITS);
+    expect(summary.rateLimitStop).toBe(true);
+    // One send to discover the floor, then one confirming send per wait.
+    expect(sim.send.sent).toHaveLength(MAX_RATE_LIMIT_WAITS + 1);
+    expect(summary.attempted).toBeLessThan(summary.workUnits);
+  });
+
+  it("does not wait for a unit it skips — only a real send costs a wait", async () => {
+    const s = store({ players: fids(4), codes: ["CODE_A"] });
+    // First response kills the code AND reports the floor: the remaining three
+    // units are skipped, so the run ends without ever waiting.
+    const rec = sleeps();
+    const send = stubSend(() => ({ errCode: 40007, rateLimitRemaining: 0 }));
+
+    const summary = await runRedemptions(s, send, opts({ sleep: rec.sleep }));
+
+    expect(summary.skipped.deadCode).toBe(3);
+    expect(summary.rateLimitWaits).toBe(0);
+    expect(rec.windowWaits()).toHaveLength(0);
+  });
+
+  it("a per-fid 40019 parks that fid only — it never triggers a window wait", async () => {
+    const s = store({ players: ["1001", "1002"], codes: ["CODE_A", "CODE_B"] });
+    const rec = sleeps();
+    const send = stubSend((req) => ({ errCode: req.fid === "1001" ? 40019 : 20000, rateLimitRemaining: 29 }));
+
+    const summary = await runRedemptions(s, send, opts({ sleep: rec.sleep }));
+
+    expect(summary.skipped.parkedFid).toBe(1);
+    expect(summary.rateLimitWaits).toBe(0);
+    expect(rec.windowWaits()).toHaveLength(0);
   });
 });
 

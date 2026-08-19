@@ -9,10 +9,13 @@ const EnvSchema = z.object({
   // project root first, so the default is correct under Task Scheduler.
   DATA_DIR: z.string().min(1).default("./data"),
 
-  // Hard cap on redemption POSTs per run. Defaults low on purpose: the roster
-  // is 117 players and the published rate limit is 30, so a bug must not be
-  // able to turn one run into 117 requests. --max-requests overrides it.
-  MAX_REQUESTS_PER_RUN: z.coerce.number().int().positive().max(30).default(10),
+  // Hard cap on redemption POSTs per run — a per-run WORK budget, not a rate
+  // limit. The 30-request IP window is enforced separately by the loop, which
+  // waits the window out and continues (see RATE_LIMIT_FLOOR in loop.ts), so a
+  // run may legitimately span several windows. The ceiling is only here to stop
+  // a bug turning one run into thousands of requests. --max-requests overrides
+  // it. The default stays low; .env sets the roster-covering value.
+  MAX_REQUESTS_PER_RUN: z.coerce.number().int().positive().max(500).default(10),
 
   // Pacing between requests. Two back-to-back calls for one fid return 40004.
   REQUEST_DELAY_MS: z.coerce.number().int().nonnegative().max(60_000).default(1_000),
