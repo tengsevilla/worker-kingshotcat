@@ -9,5 +9,8 @@ data/*.csv.tmp
 # Live data. The roster holds 117 real players' in-game IDs and nicknames, so it
 # stays out of git the same way db/seed.sql always did. Header-only *.example
 # files are committed instead; copy them and fill in.
-data/*.csv
+# Everything under data/ is live data or a backup of it, including any
+# subdirectory. `data/*.csv` was not enough -- it does not match nested paths,
+# so a backup folder would have been committed with the full roster in it.
+data/*
 !data/*.csv.example
