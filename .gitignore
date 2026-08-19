@@ -1,5 +1,13 @@
 node_modules/
 dist/
+logs/
 .env
 .env.local
 *.log
+data/*.csv.tmp
+
+# Live data. The roster holds 117 real players' in-game IDs and nicknames, so it
+# stays out of git the same way db/seed.sql always did. Header-only *.example
+# files are committed instead; copy them and fill in.
+data/*.csv
+!data/*.csv.example

@@ -1,151 +1,146 @@
-import type { Pool, RowDataPacket } from "mysql2/promise";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { FeedCode } from "../src/feed.js";
-import { pollFeed, toMysqlDatetime } from "../src/poller.js";
-import { createTestDb, insertCode, truncateAll } from "./helpers/testdb.js";
+import { toIso } from "../src/lib/store.js";
+import { pollFeed } from "../src/poller.js";
+import { makeFixture, type Fixture, type FixtureSpec } from "./helpers/fixture.js";
 
-let db: Pool;
+let fx: Fixture | null = null;
 
-beforeAll(async () => {
-  db = await createTestDb();
+afterEach(() => {
+  fx?.cleanup();
+  fx = null;
 });
-afterAll(async () => {
-  await db.end();
-});
-beforeEach(async () => {
-  await truncateAll(db);
-});
+
+function store(spec: FixtureSpec) {
+  fx = makeFixture(spec);
+  return fx.load();
+}
 
 function feedCode(code: string, over: Partial<FeedCode> = {}): FeedCode {
   return { id: 93, code, expiresAt: null, createdAt: "2026-06-04T08:26:33.194Z", ...over };
 }
 
-async function row(code: string) {
-  const [rows] = await db.query<RowDataPacket[]>("SELECT * FROM gift_codes WHERE code = ?", [code]);
-  return rows[0];
-}
-
-describe("toMysqlDatetime", () => {
-  it("drops the milliseconds the feed sends and keeps UTC", () => {
-    expect(toMysqlDatetime("2026-06-04T08:26:33.194Z")).toBe("2026-06-04 08:26:33");
+describe("toIso", () => {
+  it("drops the milliseconds the feed sends and keeps the UTC Z", () => {
+    expect(toIso("2026-06-04T08:26:33.194Z")).toBe("2026-06-04T08:26:33Z");
   });
 });
 
 describe("pollFeed — insert", () => {
-  it("inserts an unknown code as active with its feed fields", async () => {
-    const summary = await pollFeed(db, [
-      feedCode("NEWCODE", { id: 99, expiresAt: "2026-09-01T00:00:00.000Z" }),
-    ]);
+  it("inserts an unknown code as active with its feed fields", () => {
+    const s = store({});
+    const summary = pollFeed(s, [feedCode("NEWCODE", { id: 99, expiresAt: "2026-09-01T00:00:00.000Z" })]);
 
     expect(summary).toEqual({ seen: 1, inserted: 1, resurrected: 0 });
-    const r = await row("NEWCODE");
-    expect(r?.state).toBe("active");
-    expect(r?.dead_reason).toBeNull();
-    expect(r?.source_id).toBe(99);
-    expect(r?.source_created_at).toBe("2026-06-04 08:26:33");
-    expect(r?.expires_at).toBe("2026-09-01 00:00:00");
-    expect(r?.last_seen_at).not.toBeNull();
+    const c = s.codes.get("NEWCODE");
+    expect(c?.state).toBe("active");
+    expect(c?.deadReason).toBeNull();
+    expect(c?.sourceId).toBe(99);
+    expect(c?.sourceCreatedAt).toBe("2026-06-04T08:26:33Z");
+    expect(c?.expiresAt).toBe("2026-09-01T00:00:00Z");
+    expect(c?.lastSeenAt).not.toBeNull();
   });
 
-  it("keeps a null expiresAt null — null means never expires, not unknown", async () => {
-    await pollFeed(db, [feedCode("FOREVER", { expiresAt: null })]);
-    expect((await row("FOREVER"))?.expires_at).toBeNull();
+  it("keeps a null expiresAt null — null means never expires, not unknown", () => {
+    const s = store({});
+    pollFeed(s, [feedCode("FOREVER", { expiresAt: null })]);
+    expect(s.codes.get("FOREVER")?.expiresAt).toBeNull();
   });
 
-  it("is idempotent — a second poll updates rather than duplicating", async () => {
-    await pollFeed(db, [feedCode("SAMECODE")]);
-    const second = await pollFeed(db, [feedCode("SAMECODE")]);
+  it("is idempotent — a second poll updates rather than duplicating", () => {
+    const s = store({});
+    pollFeed(s, [feedCode("SAMECODE")]);
+    const second = pollFeed(s, [feedCode("SAMECODE")]);
 
     expect(second.inserted).toBe(0);
-    const [rows] = await db.query<RowDataPacket[]>("SELECT COUNT(*) n FROM gift_codes");
-    expect(rows[0]?.n).toBe(1);
+    expect(s.codes.size).toBe(1);
   });
 
-  it("treats codes differing only in case as distinct (ascii_bin)", async () => {
-    await pollFeed(db, [feedCode("Kingshot888"), feedCode("KINGSHOT888", { id: 94 })]);
-    const [rows] = await db.query<RowDataPacket[]>("SELECT COUNT(*) n FROM gift_codes");
-    expect(rows[0]?.n).toBe(2);
+  it("treats codes differing only in case as distinct — the API is case-sensitive", () => {
+    const s = store({});
+    pollFeed(s, [feedCode("Kingshot888"), feedCode("KINGSHOT888", { id: 94 })]);
+    expect(s.codes.size).toBe(2);
   });
 });
 
 describe("pollFeed — last_seen_at", () => {
-  it("bumps last_seen_at for a code the feed still lists", async () => {
-    await insertCode(db, "SEEN");
-    await db.query("UPDATE gift_codes SET last_seen_at = '2020-01-01 00:00:00' WHERE code = 'SEEN'");
+  it("bumps last_seen_at for a code the feed still lists", () => {
+    const s = store({ codes: ["SEEN"] });
+    expect(s.codes.get("SEEN")?.lastSeenAt).toBeNull();
 
-    await pollFeed(db, [feedCode("SEEN")]);
-    expect((await row("SEEN"))?.last_seen_at).not.toBe("2020-01-01 00:00:00");
+    pollFeed(s, [feedCode("SEEN")]);
+    expect(s.codes.get("SEEN")?.lastSeenAt).not.toBeNull();
   });
 
-  it("leaves codes the feed omits completely alone", async () => {
-    await insertCode(db, "OMITTED");
-    await pollFeed(db, [feedCode("LISTED")]);
+  it("leaves codes the feed omits completely alone", () => {
+    const s = store({ codes: ["OMITTED"] });
+    pollFeed(s, [feedCode("LISTED")]);
 
-    const r = await row("OMITTED");
-    expect(r?.state).toBe("active");
-    expect(r?.last_seen_at).toBeNull();
+    const c = s.codes.get("OMITTED");
+    expect(c?.state).toBe("active");
+    expect(c?.lastSeenAt).toBeNull();
   });
 });
 
 describe("pollFeed — the resurrection rule", () => {
-  it("resurrects a dead('manual') code the feed lists again", async () => {
-    await insertCode(db, "Kingshot888", "dead", "manual");
+  it("resurrects a dead('manual') code the feed lists again", () => {
+    const s = store({ codes: [{ code: "Kingshot888", state: "dead", deadReason: "manual" }] });
 
-    const summary = await pollFeed(db, [feedCode("Kingshot888")]);
+    const summary = pollFeed(s, [feedCode("Kingshot888")]);
 
     expect(summary.resurrected).toBe(1);
-    const r = await row("Kingshot888");
-    expect(r?.state).toBe("active");
-    expect(r?.dead_reason).toBeNull();
-    expect(r?.dead_at).toBeNull();
+    const c = s.codes.get("Kingshot888");
+    expect(c?.state).toBe("active");
+    expect(c?.deadReason).toBeNull();
+    expect(c?.deadAt).toBeNull();
   });
 
-  it("does NOT resurrect a code killed by err_code 40007 (dead_reason='expired')", async () => {
-    await insertCode(db, "EXPIRED1", "dead", "expired");
+  it("does NOT resurrect a code killed by err_code 40007 (dead_reason='expired')", () => {
+    const s = store({ codes: [{ code: "EXPIRED1", state: "dead", deadReason: "expired" }] });
 
-    const summary = await pollFeed(db, [feedCode("EXPIRED1")]);
+    const summary = pollFeed(s, [feedCode("EXPIRED1")]);
 
     expect(summary.resurrected).toBe(0);
-    const r = await row("EXPIRED1");
-    expect(r?.state).toBe("dead");
-    expect(r?.dead_reason).toBe("expired");
-    expect(r?.dead_at).not.toBeNull();
+    const c = s.codes.get("EXPIRED1");
+    expect(c?.state).toBe("dead");
+    expect(c?.deadReason).toBe("expired");
+    expect(c?.deadAt).not.toBeNull();
   });
 
-  it("does NOT resurrect any code killed by a real API verdict", async () => {
-    for (const reason of ["expired", "not_found", "claim_limit", "code_error"]) {
-      await insertCode(db, `DEAD_${reason}`, "dead", reason);
-    }
+  it("does NOT resurrect any code killed by a real API verdict", () => {
+    const reasons = ["expired", "not_found", "claim_limit", "code_error"];
+    const s = store({ codes: reasons.map((r) => ({ code: `DEAD_${r}`, state: "dead" as const, deadReason: r })) });
 
-    const summary = await pollFeed(
-      db,
-      ["expired", "not_found", "claim_limit", "code_error"].map((r) => feedCode(`DEAD_${r}`)),
-    );
+    const summary = pollFeed(s, reasons.map((r) => feedCode(`DEAD_${r}`)));
 
     expect(summary.resurrected).toBe(0);
-    for (const reason of ["expired", "not_found", "claim_limit", "code_error"]) {
-      const r = await row(`DEAD_${reason}`);
-      expect(r?.state, reason).toBe("dead");
-      expect(r?.dead_reason, reason).toBe(reason);
+    for (const reason of reasons) {
+      const c = s.codes.get(`DEAD_${reason}`);
+      expect(c?.state, reason).toBe("dead");
+      expect(c?.deadReason, reason).toBe(reason);
     }
   });
 
-  it("still refreshes feed fields on a code it refuses to resurrect", async () => {
-    await insertCode(db, "EXPIRED2", "dead", "expired");
-    await pollFeed(db, [feedCode("EXPIRED2", { id: 77 })]);
+  it("still refreshes feed fields on a code it refuses to resurrect", () => {
+    const s = store({ codes: [{ code: "EXPIRED2", state: "dead", deadReason: "expired" }] });
+    pollFeed(s, [feedCode("EXPIRED2", { id: 77 })]);
 
-    const r = await row("EXPIRED2");
-    expect(r?.source_id).toBe(77);
-    expect(r?.last_seen_at).not.toBeNull();
-    expect(r?.state).toBe("dead");
+    const c = s.codes.get("EXPIRED2");
+    expect(c?.sourceId).toBe(77);
+    expect(c?.lastSeenAt).not.toBeNull();
+    expect(c?.state).toBe("dead");
   });
 
-  it("counts a mixed batch correctly", async () => {
-    await insertCode(db, "MANUAL1", "dead", "manual");
-    await insertCode(db, "EXPIRED3", "dead", "expired");
-    await insertCode(db, "ALIVE", "active");
+  it("counts a mixed batch correctly", () => {
+    const s = store({
+      codes: [
+        { code: "MANUAL1", state: "dead", deadReason: "manual" },
+        { code: "EXPIRED3", state: "dead", deadReason: "expired" },
+        "ALIVE",
+      ],
+    });
 
-    const summary = await pollFeed(db, [
+    const summary = pollFeed(s, [
       feedCode("MANUAL1"),
       feedCode("EXPIRED3"),
       feedCode("ALIVE"),
@@ -153,5 +148,19 @@ describe("pollFeed — the resurrection rule", () => {
     ]);
 
     expect(summary).toEqual({ seen: 4, inserted: 1, resurrected: 1 });
+  });
+});
+
+describe("pollFeed — persistence", () => {
+  it("survives a save/load round trip", () => {
+    const s = store({ codes: [{ code: "MANUAL1", state: "dead", deadReason: "manual" }] });
+    pollFeed(s, [feedCode("MANUAL1"), feedCode("BRANDNEW", { id: 42 })]);
+    s.save();
+
+    const reloaded = fx!.load();
+    expect(reloaded.codes.get("MANUAL1")?.state).toBe("active");
+    expect(reloaded.codes.get("MANUAL1")?.deadReason).toBeNull();
+    expect(reloaded.codes.get("BRANDNEW")?.sourceId).toBe(42);
+    expect(reloaded.codes.size).toBe(2);
   });
 });

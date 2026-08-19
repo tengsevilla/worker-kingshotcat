@@ -2,12 +2,12 @@ import "dotenv/config";
 import { z } from "zod";
 
 const EnvSchema = z.object({
-  DATABASE_HOST: z.string().min(1),
-  DATABASE_PORT: z.coerce.number().int().positive().max(65535),
-  DATABASE_USER: z.string().min(1),
-  DATABASE_PASSWORD: z.string().min(1),
-  DATABASE_NAME: z.string().min(1),
   GIFTCODE_SALT: z.string().min(1),
+
+  // Directory holding players.csv, gift_codes.csv and redemptions.csv.
+  // Relative paths resolve against the process cwd; run-worker.cmd cds to the
+  // project root first, so the default is correct under Task Scheduler.
+  DATA_DIR: z.string().min(1).default("./data"),
 
   // Hard cap on redemption POSTs per run. Defaults low on purpose: the roster
   // is 117 players and the published rate limit is 30, so a bug must not be

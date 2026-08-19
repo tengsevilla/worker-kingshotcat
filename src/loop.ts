@@ -1,5 +1,5 @@
-import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import { classify, type ErrCodeEntry, type Outcome } from "./errcodes.js";
+import { classify, ERR_CODES, type ErrCodeEntry, type Outcome } from "./errcodes.js";
+import { nowIso, type Store } from "./lib/store.js";
 import type { RedeemRequest, RedeemResult } from "./redeem.js";
 
 /** Give up on a pending pair after this many attempts. */
@@ -8,64 +8,26 @@ export const MAX_ATTEMPTS = 5;
 /**
  * Stop the run when the API says this few requests remain in its window.
  * The window LENGTH is unknown (never probed), so we cannot wait it out —
- * the only safe move is to stop and let the next cron tick pick up the rest.
- * The UNIQUE(player_id, code_id) row is the progress marker; nothing is lost.
+ * the only safe move is to stop and let the next scheduled run pick up the
+ * rest. The appended ledger row is the progress marker; nothing is lost.
  */
 export const RATE_LIMIT_FLOOR = 2;
 
 /**
- * THE WORK QUERY — row form, copied from the canonical block at the foot of
- * db/schema.sql. That file is the one home for it; change it there first.
+ * The err_codes that condemn a ROSTER ENTRY rather than a code or a pair.
+ * Derived from the table in errcodes.ts so there is one source of truth —
+ * 40001 / 40020 / 40009 are not restated here.
  */
-const WORK_QUERY = `
-  SELECT p.id AS player_id, p.fid, p.kid, c.id AS code_id, c.code
-  FROM       players    p
-  JOIN       gift_codes c ON c.state = 'active'
-  LEFT JOIN  redemptions r ON r.player_id = p.id AND r.code_id = c.id
-  WHERE      p.state = 'active'
-    AND (r.id IS NULL OR (r.status = 'pending' AND r.attempts < ?))
-  ORDER BY   c.id, p.id
-`;
-
-/**
- * `attempts` is read BEFORE it is incremented: MySQL evaluates ON DUPLICATE KEY
- * UPDATE assignments left to right, and `status` is assigned first, so
- * `attempts + 1` there is the count this attempt will land on. That is what
- * retires a pair that stayed transient for MAX_ATTEMPTS runs — schema.sql lists
- * "attempts exhausted" as a cause of 'failed'.
- *
- * VALUES() is deprecated in MySQL 8.0.20+ but is the only form MariaDB 11.4
- * (the dev server) and MySQL 8 both accept.
- */
-const UPSERT_REDEMPTION = `
-  INSERT INTO redemptions (player_id, code_id, status, err_code, msg, attempts, last_attempt_at)
-  VALUES (?, ?, ?, ?, ?, 1, UTC_TIMESTAMP())
-  ON DUPLICATE KEY UPDATE
-    status          = IF(VALUES(status) = 'pending' AND attempts + 1 >= ?, 'failed', VALUES(status)),
-    err_code        = VALUES(err_code),
-    msg             = VALUES(msg),
-    attempts        = attempts + 1,
-    last_attempt_at = UTC_TIMESTAMP()
-`;
-
-const KILL_CODE = `
-  UPDATE gift_codes
-  SET    state = 'dead', dead_reason = ?, dead_at = UTC_TIMESTAMP()
-  WHERE  id = ? AND state = 'active'
-`;
-
-const FLAG_PLAYER = `
-  UPDATE players
-  SET    state = ?, state_reason = ?
-  WHERE  id = ? AND state = 'active'
-`;
+const PLAYER_FLAG_ERR_CODES: ReadonlySet<number> = new Set(
+  Object.entries(ERR_CODES)
+    .filter(([, entry]) => entry.outcome === "player_dead")
+    .map(([code]) => Number(code)),
+);
 
 export type WorkUnit = {
-  playerId: number;
-  /** String, not number: fid is BIGINT UNSIGNED and goes straight into the signature. */
+  /** String, not number: fid goes straight into the signature. */
   fid: string;
   kid: number;
-  codeId: number;
   code: string;
 };
 
@@ -92,15 +54,46 @@ export type LoopSummary = {
 
 const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-export async function selectWork(db: Pool, maxAttempts: number = MAX_ATTEMPTS): Promise<WorkUnit[]> {
-  const [rows] = await db.query<RowDataPacket[]>(WORK_QUERY, [maxAttempts]);
-  return rows.map((r) => ({
-    playerId: Number(r.player_id),
-    fid: String(r.fid),
-    kid: Number(r.kid),
-    codeId: Number(r.code_id),
-    code: String(r.code),
-  }));
+/**
+ * Roster entries the ledger has already condemned.
+ *
+ * players.csv has no state column and the worker never writes to it — the
+ * operator owns that file in Excel. So the flag is DERIVED: one 40001 / 40020 /
+ * 40009 anywhere in the ledger takes that fid out of the work list entirely,
+ * for every code, not just the one that failed. That is the same reach the
+ * `players.state` column had, without a background rewrite that would clobber
+ * the operator's edits.
+ */
+export function flaggedFids(store: Store): Set<string> {
+  const flagged = new Set<string>();
+  for (const r of store.redemptions()) {
+    if (r.errCode !== null && PLAYER_FLAG_ERR_CODES.has(r.errCode)) flagged.add(r.fid);
+  }
+  return flagged;
+}
+
+/**
+ * THE WORK LIST: every active code x every unflagged player, minus pairs the
+ * ledger has already settled. Code-major order, matching the old
+ * `ORDER BY c.id, p.id` — codes in gift_codes.csv order, players in
+ * players.csv order.
+ */
+export function selectWork(store: Store, maxAttempts: number = MAX_ATTEMPTS): WorkUnit[] {
+  const flagged = flaggedFids(store);
+  const work: WorkUnit[] = [];
+
+  for (const code of store.codes.values()) {
+    if (code.state !== "active") continue;
+    for (const player of store.players) {
+      if (flagged.has(player.fid)) continue;
+      const prior = store.redemption(player.fid, code.code);
+      // Undefined = never tried. Anything terminal stays settled; only a
+      // 'pending' row with attempts left is offered again.
+      if (prior !== undefined && !(prior.status === "pending" && prior.attempts < maxAttempts)) continue;
+      work.push({ fid: player.fid, kid: player.kid, code: code.code });
+    }
+  }
+  return work;
 }
 
 function emptyOutcomes(): Record<Outcome, number> {
@@ -124,9 +117,9 @@ function emptyOutcomes(): Record<Outcome, number> {
  * called missing is missing for every code, and a rate-limited fid stays
  * parked while other players carry on.
  */
-export async function runRedemptions(db: Pool, send: SendFn, opts: LoopOptions): Promise<LoopSummary> {
+export async function runRedemptions(store: Store, send: SendFn, opts: LoopOptions): Promise<LoopSummary> {
   const sleep = opts.sleep ?? realSleep;
-  const all = await selectWork(db);
+  const all = selectWork(store);
   const work = opts.onlyFid === null ? all : all.filter((u) => u.fid === opts.onlyFid);
 
   const summary: LoopSummary = {
@@ -139,8 +132,8 @@ export async function runRedemptions(db: Pool, send: SendFn, opts: LoopOptions):
     halted: null,
   };
 
-  const deadCodes = new Set<number>();
-  const deadPlayers = new Set<number>();
+  const deadCodes = new Set<string>();
+  const deadPlayers = new Set<string>();
   const parkedUntil = new Map<string, number>();
 
   for (const unit of work) {
@@ -148,11 +141,11 @@ export async function runRedemptions(db: Pool, send: SendFn, opts: LoopOptions):
       summary.capReached = true;
       break;
     }
-    if (deadCodes.has(unit.codeId)) {
+    if (deadCodes.has(unit.code)) {
       summary.skipped.deadCode++;
       continue;
     }
-    if (deadPlayers.has(unit.playerId)) {
+    if (deadPlayers.has(unit.fid)) {
       summary.skipped.deadPlayer++;
       continue;
     }
@@ -177,28 +170,25 @@ export async function runRedemptions(db: Pool, send: SendFn, opts: LoopOptions):
       break;
     }
 
-    await db.query<ResultSetHeader>(UPSERT_REDEMPTION, [
-      unit.playerId,
-      unit.codeId,
-      entry.status,
-      result.errCode,
-      result.msg.slice(0, 255),
+    // Appended to redemptions.csv here, before anything else can fail.
+    store.recordAttempt(
+      { fid: unit.fid, code: unit.code, status: entry.status, errCode: result.errCode, msg: result.msg.slice(0, 255) },
       MAX_ATTEMPTS,
-    ]);
+    );
 
     if (entry.outcome === "code_dead") {
-      deadCodes.add(unit.codeId);
-      await db.query<ResultSetHeader>(KILL_CODE, [entry.deadReason, unit.codeId]);
+      deadCodes.add(unit.code);
+      const code = store.codes.get(unit.code);
+      if (code !== undefined && code.state === "active") {
+        code.state = "dead";
+        code.deadReason = entry.deadReason;
+        code.deadAt = nowIso();
+      }
     }
 
-    if (entry.outcome === "player_dead") {
-      deadPlayers.add(unit.playerId);
-      await db.query<ResultSetHeader>(FLAG_PLAYER, [
-        entry.playerState,
-        `err_code ${result.errCode}: ${entry.meaning}`.slice(0, 255),
-        unit.playerId,
-      ]);
-    }
+    // No players.csv write: the flag is derived from the ledger row just
+    // appended, so the next run skips this fid for every code on its own.
+    if (entry.outcome === "player_dead") deadPlayers.add(unit.fid);
 
     // Park the fid rather than sleeping the whole run: the rate limit that
     // fires on 40019/40002 is per-fid, so every other player is still fair

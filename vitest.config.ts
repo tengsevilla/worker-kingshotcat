@@ -4,10 +4,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/**/*.test.ts"],
-    // The poller and loop suites share one real MySQL database and each rebuilds
-    // its schema in beforeAll. Run test files one at a time so they cannot drop
-    // the database out from under each other. The suite is a few seconds long;
-    // there is nothing to gain from parallelism here.
-    fileParallelism: false,
+    // Each suite makes its own temp directory, so files can run in parallel —
+    // the fileParallelism: false that guarded the shared test database is gone
+    // along with the database.
   },
 });
